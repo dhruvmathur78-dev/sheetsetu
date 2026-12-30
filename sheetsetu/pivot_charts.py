@@ -131,9 +131,13 @@ def make_chart(
     """Plotly figure with SheetSetu palette. df is usually a pivot result,
     except scatter/histogram which take the raw cleaned frame."""
     layout = dict(
-        title=title or f"{y or ''} by {x}".strip(),
+        # Title pinned top-left with a taller top margin so the Plotly
+        # modebar (top-right) never overlaps it on phone widths.
+        title=dict(text=title or f"{y or ''} by {x}".strip(),
+                   x=0.01, xanchor="left", y=0.97, yanchor="top",
+                   font=dict(size=15)),
         template="plotly_white",
-        margin=dict(l=40, r=20, t=50, b=40),
+        margin=dict(l=40, r=20, t=84, b=40),
         font=dict(family="Inter, Segoe UI, sans-serif", color="#134E4A"),
     )
     if chart_type == "bar":

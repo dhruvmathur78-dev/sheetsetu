@@ -20,8 +20,17 @@ import os
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 from sheetsetu.export import build_export_workbook, frame_to_csv_bytes, frame_to_excel_bytes
+from sheetsetu.flow import (
+    CLEAN_STEP,
+    STEP_SHORT,
+    STEPS,
+    next_step,
+    prev_step,
+    should_auto_advance,
+)
 from sheetsetu.formula import answer_query
 from sheetsetu.insights import ai_insights, rule_based_insights
 from sheetsetu.loading import load_upload
@@ -96,19 +105,16 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-STEPS = [
-    "1 · Upload",
-    "2 · Clean",
-    "3 · Formula Builder",
-    "4 · Connect Sheets",
-    "5 · Pivot & Charts",
-    "6 · Insights & Templates",
-    "7 · Export",
-]
-
-
 def init_state() -> None:
     defaults = {
+        "step": STEPS[0],
+        "pending_step": None,
+        "advanced_for": None,    # loaded_id we already auto-advanced for
+        "flash": "",             # success note shown on the step we land on
+        "scroll_nonce": 0,
+        "scroll_target": "top",  # "top" | "result"
+        "_scroll_rendered": 0,
+        "_last_step": None,
         "sheets": None,          # {sheet_name: raw df}
         "source_name": "",
         "active_sheet": None,
@@ -126,6 +132,107 @@ def init_state() -> None:
     }
     for key, value in defaults.items():
         st.session_state.setdefault(key, value)
+
+
+def request_scroll(target: str = "result") -> None:
+    """Ask for a scroll on this/next render (top of step, or result)."""
+    st.session_state.scroll_target = target
+    st.session_state.scroll_nonce += 1
+
+
+def goto(step: str, flash: str = "") -> None:
+    """Move to another step and rerun.
+
+    The sidebar radio owns the "step" widget state, so the change is
+    parked in pending_step and applied in main() before the radio is
+    created — setting a widget's state after it renders raises.
+    """
+    st.session_state.pending_step = step
+    if flash:
+        st.session_state.flash = flash
+    request_scroll("top")
+    st.rerun()
+
+
+def nav_to(step: str, flash: str = "") -> None:
+    """Button on_click version of goto(): callbacks run before the
+    script reruns, so they may set the radio's "step" state directly
+    and no explicit rerun is needed."""
+    st.session_state.step = step
+    st.session_state.pending_step = None
+    if flash:
+        st.session_state.flash = flash
+    request_scroll("top")
+
+
+def render_scroll() -> None:
+    """Emit the scroll snippet once per request (static JS only).
+
+    The nonce is an internal integer and the target an internal enum —
+    no user data is interpolated. On narrow screens it also tries to
+    close the sidebar after a step change so the new step is visible
+    (best effort: Streamlit exposes no Python API for this).
+    """
+    nonce = st.session_state.scroll_nonce
+    if nonce == st.session_state._scroll_rendered:
+        return
+    st.session_state._scroll_rendered = nonce
+    target = "result" if st.session_state.scroll_target == "result" else "top"
+    components.html(
+        f"""
+        <script>
+        // sheetsetu-scroll-{nonce}-{target}
+        setTimeout(function () {{
+          try {{
+            var doc = window.parent.document;
+            if (window.parent.innerWidth < 768) {{
+              var btn = doc.querySelector(
+                '[data-testid="stSidebarCollapseButton"] button, ' +
+                'button[data-testid="stSidebarCollapseButton"]');
+              var sb = doc.querySelector('section[data-testid="stSidebar"]');
+              if (btn && sb && sb.getAttribute('aria-expanded') === 'true') {{
+                btn.click();
+              }}
+            }}
+            if ("{target}" === "result") {{
+              var el = doc.getElementById('ss-result');
+              if (el) {{ el.scrollIntoView({{behavior: 'smooth', block: 'start'}}); return; }}
+            }}
+            var main = doc.querySelector('[data-testid="stAppViewContainer"]') ||
+                       doc.querySelector('section.main');
+            if (main) main.scrollTo({{top: 0, behavior: 'smooth'}});
+            window.parent.scrollTo({{top: 0, behavior: 'smooth'}});
+          }} catch (e) {{}}
+        }}, 350);
+        </script>
+        """,
+        height=0,
+    )
+
+
+def result_anchor() -> None:
+    """Static anchor that render_scroll() scrolls into view."""
+    st.markdown('<div id="ss-result"></div>', unsafe_allow_html=True)
+
+
+def step_nav(step: str, where: str) -> None:
+    """Visible main-area prev/next buttons — phone users never need
+    the hidden sidebar to move forward."""
+    prev_s, next_s = prev_step(step), next_step(step)
+    idx = STEPS.index(step) + 1
+    st.caption(f"Step {idx} / {len(STEPS)} · {STEP_SHORT[step]}")
+    col_prev, col_next = st.columns(2)
+    if prev_s:
+        col_prev.button(
+            f"← {STEP_SHORT[prev_s]}", key=f"nav_prev_{where}",
+            use_container_width=True, on_click=nav_to, args=(prev_s,),
+        )
+    if next_s:
+        col_next.button(
+            f"Agla step: {STEP_SHORT[next_s]} →", key=f"nav_next_{where}",
+            type="primary", use_container_width=True,
+            on_click=nav_to, args=(next_s,),
+        )
 
 
 def hero() -> None:
@@ -198,12 +305,18 @@ def page_upload() -> None:
             "ka kaam saaf dikhe.</p></div>",
             unsafe_allow_html=True,
         )
-        if st.button("Sample data load karo", type="primary", use_container_width=True):
+        def load_sample() -> None:
             set_data(
                 {"Sales_Raw": sample_dirty_sales(), "City_Info": sample_city_info()},
                 "Sample data (SheetSetu demo)",
             )
-            st.success("Sample data load ho gaya — ab Step 2 · Clean par jao.")
+            st.session_state.advanced_for = "sample"
+            nav_to(CLEAN_STEP,
+                   flash="✅ Sample data load ho gaya (52 rows) — ye raha Step 2 · Clean. "
+                         "Neeche quality report dekho, phir Auto-Clean chalao 👇")
+
+        st.button("🧪 Sample data load karo", type="primary",
+                  use_container_width=True, on_click=load_sample)
         st.download_button(
             "Sample dirty Excel download karo",
             data=sample_workbook_bytes(),
@@ -228,11 +341,21 @@ def page_upload() -> None:
             except UploadError as exc:
                 st.error(str(exc))
             else:
-                if st.session_state.source_name != uploaded.name:
+                loaded_id = f"upload:{uploaded.name}:{uploaded.size}"
+                if should_auto_advance(loaded_id, st.session_state.advanced_for):
                     set_data(sheets, uploaded.name)
-                st.success(f"'{uploaded.name}' load ho gayi — {len(sheets)} sheet(s) mili.")
+                    st.session_state.advanced_for = loaded_id
+                    goto(CLEAN_STEP,
+                         flash=f"✅ '{uploaded.name}' load ho gayi — "
+                               f"{len(sheets)} sheet(s) mili. Ye raha Step 2 · Clean 👇")
+                elif st.session_state.source_name != uploaded.name:
+                    set_data(sheets, uploaded.name)
+                st.success(f"'{uploaded.name}' load hai — {len(sheets)} sheet(s).")
 
     if st.session_state.sheets:
+        st.button("Step 2 · Clean par jao →", type="primary",
+                  use_container_width=True, key="upload_next",
+                  on_click=nav_to, args=(CLEAN_STEP,))
         names = list(st.session_state.sheets)
         chosen = st.selectbox(
             "Kaunsi sheet par kaam karna hai?",
@@ -285,9 +408,11 @@ def page_clean() -> None:
         st.session_state.cleaned = cleaned
         st.session_state.clean_report = report
         logger.info("auto_clean_done")
+        request_scroll("result")
         st.success("Clean ho gaya! Neeche dekho kya-kya badla.")
 
     if st.session_state.cleaned is not None:
+        result_anchor()
         report = st.session_state.clean_report
         c = st.columns(4)
         c[0].metric("Pehle rows", report["before_rows"])
@@ -366,24 +491,35 @@ def page_formula() -> None:
         "profit margin percent",
         "city wise sales share percentage",
     ]
+    def run_formula(text: str) -> None:
+        result = answer_query(text, df)
+        st.session_state.last_formula = (text, result)
+        if result.understood:
+            st.session_state.formula_history.append(
+                {"question": text, "intent": result.intent, "formula": result.formula}
+            )
+        logger.info("formula_answered")
+        request_scroll("result")
+
+    st.caption("Example par tap karo — formula turant ban jayega:")
     cols = st.columns(4)
     for i, example in enumerate(examples):
-        if cols[i % 4].button(example, use_container_width=True):
-            st.session_state.formula_query = example
+        if cols[i % 4].button(example, use_container_width=True,
+                              key=f"formula_example_{i}"):
+            # Set before the text_input below is created this run, so the
+            # box shows the example; then run it immediately (Update 7 —
+            # a chip tap must not feel like "nothing happened").
+            st.session_state.formula_query_input = example
+            run_formula(example)
     query = st.text_input(
         "Apna sawal likho",
-        value=st.session_state.get("formula_query", ""),
+        key="formula_query_input",
         placeholder="har city ki total sales",
     )
     if st.button("Formula banao", type="primary") and query.strip():
-        result = answer_query(query, df)
-        st.session_state.last_formula = (query, result)
-        if result.understood:
-            st.session_state.formula_history.append(
-                {"question": query, "intent": result.intent, "formula": result.formula}
-            )
-        logger.info("formula_answered")
+        run_formula(query)
     if st.session_state.last_formula:
+        result_anchor()
         asked, result = st.session_state.last_formula
         if not result.understood:
             st.warning(result.intent)
@@ -472,8 +608,12 @@ def page_connect() -> None:
         else:
             st.session_state.merged = outcome
             logger.info("lookup_done")
+            request_scroll("result")
     outcome = st.session_state.merged
     if outcome:
+        result_anchor()
+        st.success(f"✅ Connect ho gaya! {outcome['matched_rows']} rows match hue, "
+                   f"{outcome['unmatched_rows']} rows ka match nahi mila.")
         m = st.columns(4)
         m[0].metric("Left rows", outcome["total_left_rows"])
         m[1].metric("Matched", outcome["matched_rows"])
@@ -512,17 +652,20 @@ def page_pivot() -> None:
                 f'<p>{html.escape(suggestion["reason"])}</p></div>',
                 unsafe_allow_html=True,
             )
-        if col_btn.button("Apply", key=f"apply_{i}", use_container_width=True):
-            if suggestion["chart"] in ("scatter", "histogram"):
+        def apply_suggestion(sugg: dict = suggestion) -> None:
+            if sugg["chart"] in ("scatter", "histogram"):
                 st.session_state.pivot = None
-                st.session_state.pivot_spec = {**suggestion, "raw_chart": True}
+                st.session_state.pivot_spec = {**sugg, "raw_chart": True}
             else:
                 st.session_state.pivot = make_pivot(
-                    df, suggestion["rows"], suggestion["values"],
-                    suggestion["agg"], suggestion.get("date_group"),
+                    df, sugg["rows"], sugg["values"],
+                    sugg["agg"], sugg.get("date_group"),
                 )
-                st.session_state.pivot_spec = suggestion
-            st.rerun()
+                st.session_state.pivot_spec = sugg
+            request_scroll("result")
+
+        col_btn.button("Apply", key=f"apply_{i}", use_container_width=True,
+                       on_click=apply_suggestion)
 
     st.markdown("**Ya khud pivot banao**")
     types = column_types(df)
@@ -541,18 +684,23 @@ def page_pivot() -> None:
             "title": f"{rows} wise {AGG_LABELS[agg].lower()} {values}",
             "date_group": date_group,
         }
+        request_scroll("result")
     spec = st.session_state.pivot_spec
+    chart_config = {"displaylogo": False,
+                    "modeBarButtonsToRemove": ["lasso2d", "select2d"]}
     if spec and spec.get("raw_chart"):
+        result_anchor()
         fig = make_chart(df, spec["chart"], spec["rows"],
                          spec["values"] if spec["chart"] == "scatter" else None,
                          title=spec["title"])
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config=chart_config)
     elif st.session_state.pivot is not None and spec:
+        result_anchor()
         pivot = st.session_state.pivot
         st.dataframe(pivot, use_container_width=True, hide_index=True)
         fig = make_chart(pivot, spec.get("chart", "bar"), pivot.columns[0],
                          pivot.columns[1], title=spec.get("title", "Pivot chart"))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, use_container_width=True, config=chart_config)
 
 
 # ----------------------------------------------------- Insights/Templates
@@ -601,9 +749,14 @@ def page_insights() -> None:
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 use_container_width=True,
             )
-            if st.button(f"{name} sample load karo", use_container_width=True):
-                set_data({name: template_frame(name)}, f"{name} template sample")
-                st.success(f"{name} sample load ho gaya — Step 2 se aage badho.")
+            def load_template(tname: str = name) -> None:
+                set_data({tname: template_frame(tname)}, f"{tname} template sample")
+                st.session_state.advanced_for = f"template:{tname}"
+                nav_to(CLEAN_STEP,
+                       flash=f"✅ {tname} sample load ho gaya — ye raha Step 2 · Clean 👇")
+
+            st.button(f"{name} sample load karo", use_container_width=True,
+                      on_click=load_template)
 
 
 # ---------------------------------------------------------------- Export
@@ -666,21 +819,31 @@ def page_export() -> None:
 
 def main() -> None:
     init_state()
+    # Apply a parked step change before the sidebar radio (which owns
+    # the "step" widget state) is created.
+    if st.session_state.pending_step in STEPS:
+        st.session_state.step = st.session_state.pending_step
+    st.session_state.pending_step = None
     with st.sidebar:
         st.markdown("## 🌉 SheetSetu")
         st.caption("Raw Excel do, ready report lo.")
-        step = st.radio("Steps", STEPS, label_visibility="collapsed")
+        step = st.radio("Steps", STEPS, key="step", label_visibility="collapsed")
         st.divider()
-        if st.session_state.sheets:
-            st.caption(f"📄 {st.session_state.source_name}")
-            st.caption(f"Sheet: {st.session_state.active_sheet}")
-            if st.session_state.cleaned is not None:
-                st.caption(f"✅ Cleaned: {len(st.session_state.cleaned):,} rows ready")
-        else:
-            st.caption("Abhi koi data load nahi hai.")
+        # Placeholder filled AFTER the page runs, so the status can
+        # never be stale (Update 7: it used to say "koi data load
+        # nahi hai" right after the sample loaded).
+        status_slot = st.empty()
         st.divider()
         st.caption("By Dhruv Mathur · Free tool · Bina API key ke chalta hai")
+    if step != st.session_state._last_step:
+        if st.session_state._last_step is not None:
+            request_scroll("top")
+        st.session_state._last_step = step
     hero()
+    if st.session_state.flash:
+        st.success(st.session_state.flash)
+        st.session_state.flash = ""
+    step_nav(step, "top")
     pages = {
         STEPS[0]: page_upload,
         STEPS[1]: page_clean,
@@ -691,6 +854,17 @@ def main() -> None:
         STEPS[6]: page_export,
     }
     pages[step]()
+    st.divider()
+    step_nav(step, "bottom")
+    with status_slot.container():
+        if st.session_state.sheets:
+            st.caption(f"📄 {st.session_state.source_name}")
+            st.caption(f"Sheet: {st.session_state.active_sheet}")
+            if st.session_state.cleaned is not None:
+                st.caption(f"✅ Cleaned: {len(st.session_state.cleaned):,} rows ready")
+        else:
+            st.caption("Abhi koi data load nahi hai.")
+    render_scroll()
 
 
 if __name__ == "__main__":
